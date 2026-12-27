@@ -10,6 +10,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test and Lint
@@ -39,7 +42,6 @@ jobs:
           ruff check .
 
       - name: Test with pytest
-        continue-on-error: ${{ matrix.python-version == '3.13' || matrix.python-version == '3.14' }}
         run: |
           pip install pytest
           pytest
