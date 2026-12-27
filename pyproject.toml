@@ -29,6 +29,7 @@ classifiers = [
 dependencies = [
     "requests>=2.20.0",
     "PyYAML>=6.0",
+    "cryptography>=3.1",
 ]
 
 [project.urls]

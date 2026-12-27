@@ -31,6 +31,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Check that the package imports with runtime dependencies only
+        run: |
+          python -m venv /tmp/runtime-only
+          /tmp/runtime-only/bin/pip install .
+          cd /tmp && /tmp/runtime-only/bin/python -c "import walutomat_py"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
