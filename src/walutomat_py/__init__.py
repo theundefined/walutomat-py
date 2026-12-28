@@ -5,7 +5,7 @@
 A Python library for the Walutomat.pl API
 """
 
-__version__ = "0.0.20251110.201342"
+__version__ = "0.0.20261228.1619"
 
 from .client import WalutomatAPIError, WalutomatClient
 
