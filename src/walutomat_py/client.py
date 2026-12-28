@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode, urlsplit
 
 import requests
 from cryptography.hazmat.backends import default_backend
@@ -27,11 +28,13 @@ class WalutomatClient:
         api_key: str,
         private_key_path: Optional[str] = None,
         sandbox: bool = False,
+        timeout: float = 10.0,
     ):
         self.api_key = api_key
         self.private_key_path = private_key_path
         self.base_url = self.BASE_URL_SANDBOX if sandbox else self.BASE_URL_PROD
         self.private_key = None
+        self.timeout = timeout
 
         if private_key_path:
             if not os.path.exists(private_key_path):
@@ -55,7 +58,6 @@ class WalutomatClient:
         signature = self.private_key.sign(message, padding.PKCS1v15(), hashes.SHA256())
         return base64.b64encode(signature).decode("utf-8")
 
-    # noqa: C901
     def _make_request(
         self,
         method: str,
@@ -64,53 +66,29 @@ class WalutomatClient:
         data: Optional[Dict[str, Any]] = None,
         signed: bool = False,
     ) -> Dict[str, Any]:
+        # The query string and body are encoded once here, so that exactly the same text is signed and sent.
         url = f"{self.base_url}{path}"
+        if params:
+            url += "?" + urlencode(params, safe=":,")
+        body = urlencode(data) if data else ""
         headers = {
             "X-API-Key": self.api_key,
-            "Content-Type": "application/json"
-            if method in ["POST", "PUT"] and data
-            else "application/x-www-form-urlencoded",
+            "Content-Type": "application/x-www-form-urlencoded",
         }
 
         if signed:
             timestamp = (
                 datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             )
-
-            # Determine body for signature based on Content-Type and data type
-            if data:
-                if isinstance(data, str):  # For signed GET requests, data is already the query string
-                    body_for_signature = data
-                elif headers["Content-Type"] == "application/json":
-                    body_for_signature = json.dumps(
-                        data, separators=(",", ":")
-                    )  # Ensure no extra whitespace for signature
-                elif headers["Content-Type"] == "application/x-www-form-urlencoded":
-                    # For form-urlencoded, body needs to be constructed from data dict
-                    # Order of params in form-urlencoded body for signature is crucial.
-                    # API docs imply alphabetical sorting.
-                    # Let's assume alphabetical sorting for now.
-                    sorted_data_items = sorted(data.items())
-                    body_for_signature = "&".join([f"{k}={v}" for k, v in sorted_data_items])
-                else:
-                    body_for_signature = ""  # Fallback for other content types
-            else:
-                body_for_signature = ""
-
-            signature = self._generate_signature(timestamp, path, body_for_signature)
+            # Signed message: timestamp + endpoint + body, where the endpoint includes "/api/v2.0.0"
+            # and the query string. See https://api.walutomat.pl/v2.0.0/
+            parts = urlsplit(url)
+            endpoint = f"{parts.path}?{parts.query}" if parts.query else parts.path
             headers["X-API-Timestamp"] = timestamp
-            headers["X-API-Signature"] = signature
+            headers["X-API-Signature"] = self._generate_signature(timestamp, endpoint, body)
 
         try:
-            response: requests.Response
-            if method == "GET":
-                response = requests.get(url, headers=headers, params=params)
-            elif method == "POST":
-                if headers["Content-Type"] == "application/json":
-                    response = requests.post(url, headers=headers, json=data)
-                else:  # application/x-www-form-urlencoded
-                    response = requests.post(url, headers=headers, data=data)
-            # Add other methods (PUT, DELETE) if needed later
+            response = requests.request(method, url, headers=headers, data=body or None, timeout=self.timeout)
 
             response.raise_for_status()  # Raise HTTPError for 4xx or 5xx responses
 
@@ -216,12 +194,4 @@ class WalutomatClient:
         if sort_order:
             params["sortOrder"] = sort_order
 
-        # For GET requests with signed=True, the body for signature is the query string.
-        # API docs example for /account/history: query string is part of signed msg.
-        # Query params must be sorted alphabetically for consistent signature generation.
-        sorted_params = sorted(params.items())
-        query_string_for_signature = "&".join([f"{k}={v}" for k, v in sorted_params])
-
-        # The _make_request method will handle the actual URL construction with params
-        # and pass the query_string_for_signature as the body for signing.
-        return self._make_request("GET", path, params=params, data=query_string_for_signature, signed=True)
+        return self._make_request("GET", path, params=params, signed=True)

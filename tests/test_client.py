@@ -1,8 +1,10 @@
 import base64
 import os
 import tempfile
+from urllib.parse import urlsplit
 
 import pytest
+import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
@@ -151,29 +153,73 @@ def test_get_history_success(requests_mock, client_with_private_key, rsa_key_pai
     assert "X-API-Timestamp" in request_headers
     assert "X-API-Signature" in request_headers
 
-    # Manually verify the signature
-    timestamp = request_headers["X-API-Timestamp"]
+    assert_signature_matches_request(requests_mock.request_history[0], private_key_obj)
 
-    # The body for signature for GET /account/history is the sorted query string
-    # The parameters are sorted alphabetically by key
-    expected_query_params = {
-        "dateFrom": "2023-01-01T00:00:00Z",
-        "currencies": "PLN,EUR",
-        "sortOrder": "ASC",
-    }
-    sorted_params = sorted(expected_query_params.items())
-    body_for_signature = "&".join([f"{k}={v}" for k, v in sorted_params])
 
-    message_to_sign = f"{timestamp}{history_path}{body_for_signature}".encode("utf-8")
-
-    expected_signature = private_key_obj.sign(
-        message_to_sign,
+def assert_signature_matches_request(request, private_key):
+    """Verify the signature as documented: timestamp + "/api/v2.0.0/...?query" + body, exactly as sent."""
+    url = urlsplit(request.url)
+    # requests_mock lowercases `request.path` and `request.query`, so take both from the raw URL.
+    endpoint = f"{url.path}?{url.query}" if url.query else url.path
+    message = f"{request.headers['X-API-Timestamp']}{endpoint}{request.body or ''}".encode("utf-8")
+    private_key.public_key().verify(
+        base64.b64decode(request.headers["X-API-Signature"]),
+        message,
         padding.PKCS1v15(),
         hashes.SHA256(),
     )
-    expected_signature_b64 = base64.b64encode(expected_signature).decode("utf-8")
 
-    assert request_headers["X-API-Signature"] == expected_signature_b64
+
+def test_history_signs_full_endpoint_with_query(requests_mock, client_with_private_key, rsa_key_pair):
+    requests_mock.get(f"{BASE_URL_PROD}/account/history", json={"success": True, "result": []})
+
+    client_with_private_key.get_history(
+        date_from="2023-01-01T00:00:00+01:00", currencies=["PLN", "EUR"], item_limit=2, sort_order="ASC"
+    )
+
+    request = requests_mock.request_history[0]
+    query = "dateFrom=2023-01-01T00:00:00%2B01:00&currencies=PLN,EUR&itemLimit=2&sortOrder=ASC"
+    assert urlsplit(request.url).query == query
+    assert_signature_matches_request(request, rsa_key_pair[1])
+
+
+def test_history_without_filters_signs_path_only(requests_mock, client_with_private_key, rsa_key_pair):
+    requests_mock.get(f"{BASE_URL_PROD}/account/history", json={"success": True, "result": []})
+
+    client_with_private_key.get_history()
+
+    request = requests_mock.request_history[0]
+    assert request.url == f"{BASE_URL_PROD}/account/history"
+    assert_signature_matches_request(request, rsa_key_pair[1])
+
+
+def test_signed_post_signs_the_form_body_that_is_sent(requests_mock, client_with_private_key, rsa_key_pair):
+    requests_mock.post(f"{BASE_URL_PROD}/direct_fx/exchanges", json={"success": True, "result": {}})
+
+    client_with_private_key._make_request(
+        "POST", "/direct_fx/exchanges", data={"submitId": "abc", "currencyPair": "EURPLN"}, signed=True
+    )
+
+    request = requests_mock.request_history[0]
+    assert request.body == "submitId=abc&currencyPair=EURPLN"
+    assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+    assert_signature_matches_request(request, rsa_key_pair[1])
+
+
+@pytest.mark.parametrize("options, expected", [({}, 10.0), ({"timeout": 3}, 3)])
+def test_requests_use_a_timeout(requests_mock, options, expected):
+    requests_mock.get(f"{BASE_URL_PROD}/account/balances", json={"success": True, "result": []})
+
+    WalutomatClient(api_key=API_KEY, **options).get_balances()
+
+    assert requests_mock.request_history[0].timeout == expected
+
+
+def test_timeout_is_reported_as_api_error(requests_mock, client_prod):
+    requests_mock.get(f"{BASE_URL_PROD}/account/balances", exc=requests.exceptions.ReadTimeout)
+
+    with pytest.raises(WalutomatAPIError, match="Timeout error"):
+        client_prod.get_balances()
 
 
 def test_get_public_rate_success(requests_mock):
